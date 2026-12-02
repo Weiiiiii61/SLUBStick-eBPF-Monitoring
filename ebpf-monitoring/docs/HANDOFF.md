@@ -40,6 +40,14 @@ tail -f run_all.log
 - **Resumable:** if the VM or the run stops, start the same command again; finished runs
   are counted from `runs.csv` and are not repeated.
 - Results go to `~/ebpf_results/<hostname>_<date>/` unless you pass `--results-dir`.
+- **Expected runtime (estimates — measure with `--reps 3` first):** in a `--reps 1` smoke
+  test each PUD run took about 2 s and each PMD run about 4 s, including eBPF monitor
+  start-up. (That smoke test still used a 1 s pause between runs, which accounts for about
+  half of the 2 s figure; the default is now no pause.) At those rates each of experiments 2
+  and 3 is expected to take roughly 5-6 hours, the controls about 25 minutes, and all three
+  together roughly 10-12 hours.
+- By default there is now no pause between runs (matching the official `do_eval` scripts).
+  To re-enable a pause, run `SLEEP_BETWEEN=1 ./run_all.sh` (seconds).
 
 ## 5. Hand the results back
 1. Fill in `docs/ENVIRONMENT_TEMPLATE.md` (one copy per machine).

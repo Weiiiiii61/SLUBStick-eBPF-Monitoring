@@ -34,5 +34,5 @@ C3_CMD="stress-ng --sock 2 --timeout ${C_DURATION}s"
 
 # --- Misc ----------------------------------------------------------------
 RUN_TIMEOUT="${RUN_TIMEOUT:-120}"        # seconds; passed to the monitor as --timeout
-SLEEP_BETWEEN="${SLEEP_BETWEEN:-1}"      # pause after every run
+SLEEP_BETWEEN="${SLEEP_BETWEEN:-0}"      # seconds paused after every run; default 0 matches the official do_eval scripts (no pause). Set to 1+ if the VM needs a pause between runs.
 MONITOR_MODE="detailed"                  # the only mode used in these experiments
