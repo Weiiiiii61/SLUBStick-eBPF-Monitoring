@@ -5,3 +5,9 @@ data*
 nohup.out
 .vscode
 usesec24-ae-latex.zip
+
+# Raw experiment output stays out of git; commit only summary CSVs / figures.
+ebpf-monitoring/results/raw/
+*.qcow2
+__pycache__/
+*.pyc

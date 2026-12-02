@@ -1,0 +1,60 @@
+# Hand-off runbook
+
+Everything below runs inside the official evaluation VM as a **normal user with sudo**
+(do not run the scripts as root: the monitor drops privileges for the workload).
+
+## 1. Get the code
+```bash
+git clone <this repository>
+cd SLUBStick-eBPF-Monitoring/ebpf-monitoring
+```
+
+## 2. Prepare
+1. Bring the VM to the same state you used for the official `do_eval.sh` run
+   (exploits built, `helper.ko` loaded, required system settings applied).
+2. Install the extras: `sudo apt install bpftrace stress-ng`.
+3. Check: `bash tools/check_env.sh` - every line must be `[ OK ]`
+   (a `[WARN]` about uprobe symbols means experiment 3 will have no `phases.csv`; tell us).
+4. Optional: confirm the C1-C3 `stress-ng` commands in `experiments/config.sh` match the
+   control-group specification.
+
+## 3. Smoke test (a few minutes)
+```bash
+cd experiments
+./run_all.sh --dry-run          # lists every cell and the number of runs
+./run_all.sh --reps 3 --results-dir ~/ebpf_smoke
+```
+Open `~/ebpf_smoke/runs.csv`: there should be one row per run with a `result`
+(`SUCCESS`, `FAIL`, `RETRY` for E6; `OK` for controls). Look at one run folder, e.g.
+`ls ~/ebpf_smoke/ebpf_tracepoint_uprobe/pud_8_pin/e3_*/` - it should contain
+`events.csv`, `time_bins.csv`, `histograms.csv`, `metadata.json`, `monitor.log`,
+`workload.log` and (uprobe experiment) `phases.csv`. Please note how long the smoke test took.
+
+## 4. Full run
+```bash
+nohup ./run_all.sh > run_all.log 2>&1 &
+tail -f run_all.log
+```
+- Each experiment can also be started alone: `./run_all.sh --only controls`
+  (`ebpf-tracepoint`, `ebpf-tracepoint-uprobe`).
+- **Resumable:** if the VM or the run stops, start the same command again; finished runs
+  are counted from `runs.csv` and are not repeated.
+- Results go to `~/ebpf_results/<hostname>_<date>/` unless you pass `--results-dir`.
+
+## 5. Hand the results back
+1. Fill in `docs/ENVIRONMENT_TEMPLATE.md` (one copy per machine).
+2. Archive the whole results directory:
+   `tar czf ebpf_results.tar.gz -C ~/ebpf_results .`
+3. Optionally run the analysis (on any machine with Python 3):
+   ```bash
+   python3 analysis/summarize_e6.py ~/ebpf_results/<dir>
+   python3 analysis/summarize_monitor.py ~/ebpf_results/<dir>
+   python3 analysis/compare.py ~/ebpf_results/<dir>
+   ```
+   and commit only the small summary files (`summary_e6.csv`, `monitor_runs.csv`,
+   `figures/`) on a branch named `results/<your-name>-<date>`. Raw run folders are shared
+   as the archive, not through git.
+
+## If something goes wrong
+Send us `runs.csv`, `environment_snapshot.txt`, the last 50 lines of `run_all.log`, and
+`<results>/<experiment>/<cell>/last_console.txt` of the failing cell.

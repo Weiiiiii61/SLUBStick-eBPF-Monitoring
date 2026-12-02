@@ -1,0 +1,32 @@
+#!/usr/bin/env bpftrace
+// Lightweight 監控：事件只在 kernel 內計數，每秒輸出一次彙總。
+// 已排除 comm 為 bpftrace、grep 的事件（監控程式自己產生的事件）。
+// 配合 bpftrace 0.14（L2）：該版本的 BEGIN／END 會失敗，所以腳本不使用它們。
+// 由 run_monitor.sh 呼叫，原始輸出再用 light_to_csv.py 轉成 CSV。
+
+tracepoint:kmem:kmalloc
+/comm != "bpftrace" && comm != "grep"/
+{
+    @kmalloc = count();
+    @size = hist(args->bytes_req);   // kmalloc 要求大小分布（每秒輸出並歸零）
+}
+
+tracepoint:kmem:kfree          /comm != "bpftrace" && comm != "grep"/ { @kfree = count(); }
+tracepoint:kmem:mm_page_alloc  /comm != "bpftrace" && comm != "grep"/ { @page_alloc = count(); }
+tracepoint:kmem:mm_page_free   /comm != "bpftrace" && comm != "grep"/ { @page_free = count(); }
+
+interval:s:1
+{
+    printf("TICK %llu\n", nsecs);
+    print(@kmalloc);
+    print(@kfree);
+    print(@page_alloc);
+    print(@page_free);
+    print(@size);
+    clear(@kmalloc);
+    clear(@kfree);
+    clear(@page_alloc);
+    clear(@page_free);
+    clear(@size);
+    printf("TOCK\n");   // 這一秒彙總結束；之後（例如結束時自動印出的總計）一律忽略
+}

@@ -1,0 +1,605 @@
+#!/usr/bin/env python3
+
+import argparse
+import csv
+import json
+import os
+import platform
+import pwd
+import queue
+import re
+import signal
+import subprocess
+import sys
+import threading
+
+from datetime import datetime, timezone
+from pathlib import Path
+from time import monotonic
+
+EVENTS = (
+    "kmalloc",
+    "kfree",
+    "mm_page_alloc",
+    "mm_page_free",
+)
+
+BIN_NS = 100_000_000
+
+COUNT_RE = re.compile(
+    r"^@events\[tracepoint:kmem:(\w+)\]:\s*(\d+)$"
+)
+
+BIN_RE = re.compile(
+    r"^@bins\[tracepoint:kmem:(\w+),\s*(\d+)\]:\s*(\d+)$"
+)
+
+BUCKET_RE = re.compile(
+    r"^\s*(\[[^\]]+[\)\]])\s+(\d+)\s+\|"
+)
+
+
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+def make_program(mode):
+
+    if mode == "lightweight":
+
+        probes = ",".join(
+            "tracepoint:kmem:" + event
+            for event in EVENTS
+        )
+
+        program = f"""
+{probes} {{
+    @events[probe] = count();
+    @bins[probe, nsecs / {BIN_NS}] = count();
+}}
+"""
+
+    else:
+
+        probes = ",".join(
+            "tracepoint:kmem:" + event
+            for event in EVENTS[1:]
+        )
+
+        program = f"""
+{probes} {{
+    @events[probe] = count();
+    @bins[probe, nsecs / {BIN_NS}] = count();
+}}
+
+tracepoint:kmem:kmalloc {{
+    @events[probe] = count();
+    @bins[probe, nsecs / {BIN_NS}] = count();
+
+    @requested_bytes = hist(args->bytes_req);
+    @allocated_bytes = hist(args->bytes_alloc);
+}}
+"""
+
+    program += """
+interval:ms:200 {
+    if (@ready == 0) {
+        @ready = 1;
+        printf("MONITOR_READY\\n");
+    }
+}
+"""
+
+    return program
+
+
+def get_original_user():
+
+    uid = int(os.environ["SUDO_UID"])
+    gid = int(os.environ["SUDO_GID"])
+
+    account = pwd.getpwuid(uid)
+
+    return uid, gid, account
+
+
+def drop_privileges():
+
+    uid, gid, account = get_original_user()
+
+    def apply():
+
+        os.initgroups(account.pw_name, gid)
+        os.setgid(gid)
+        os.setuid(uid)
+
+    return apply
+
+
+def parse_monitor(text):
+
+    counts = dict.fromkeys(EVENTS, 0)
+
+    bins = []
+
+    histograms = {
+        "requested_bytes": [],
+        "allocated_bytes": [],
+    }
+
+    current = None
+
+    for raw in text.splitlines():
+
+        line = raw.strip()
+
+        match = COUNT_RE.fullmatch(line)
+
+        if match:
+
+            event, count = match.groups()
+
+            if event in counts:
+                counts[event] = int(count)
+
+            current = None
+            continue
+
+        match = BIN_RE.fullmatch(line)
+
+        if match:
+
+            event, bin_id, count = match.groups()
+
+            if event in EVENTS:
+
+                bins.append((
+                    event,
+                    int(bin_id),
+                    int(count),
+                ))
+
+            current = None
+            continue
+
+        if line in (
+            "@requested_bytes:",
+            "@allocated_bytes:",
+        ):
+
+            current = line[1:-1]
+            continue
+
+        if line.startswith("@"):
+
+            current = None
+            continue
+
+        if current is not None:
+
+            match = BUCKET_RE.match(line)
+
+            if match:
+
+                bucket, count = match.groups()
+
+                histograms[current].append((
+                    bucket,
+                    int(count),
+                ))
+
+    return counts, bins, histograms
+
+
+def run(args):
+
+    if os.geteuid() != 0:
+        raise RuntimeError("Please run with sudo.")
+
+    if "SUDO_UID" not in os.environ:
+        raise RuntimeError(
+            "Run sudo from the normal user account."
+        )
+
+    command = list(args.command)
+
+    if command and command[0] == "--":
+        command.pop(0)
+
+    if not command:
+        raise RuntimeError("No workload specified.")
+
+    started = utc_now()
+
+    run_id = started.strftime(
+        "e3_%Y%m%dT%H%M%S_%fZ"
+    )
+
+    output = args.output_dir / run_id
+
+    output.mkdir(
+        parents=True,
+        exist_ok=False,
+    )
+
+    uid, gid, account = get_original_user()
+
+    os.chown(output, uid, gid)
+
+    monitor = None
+    workload = None
+
+    lines = []
+    line_queue = queue.Queue()
+
+    ready = False
+
+    workload_start = None
+    workload_end = None
+
+    returncode = None
+    timed_out = False
+    error = None
+
+    try:
+
+        monitor = subprocess.Popen(
+            [
+                "bpftrace",
+                "-B",
+                "none",
+                "-e",
+                make_program(args.mode),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            start_new_session=True,
+        )
+
+        def reader():
+
+            for line in monitor.stdout:
+                line_queue.put(line)
+
+            line_queue.put(None)
+
+        thread = threading.Thread(
+            target=reader,
+            daemon=True,
+        )
+
+        thread.start()
+
+        deadline = monotonic() + 30
+
+        while monotonic() < deadline:
+
+            try:
+                line = line_queue.get(timeout=0.2)
+
+            except queue.Empty:
+                continue
+
+            if line is None:
+                raise RuntimeError(
+                    "bpftrace exited before READY."
+                )
+
+            lines.append(line)
+
+            if line.strip() == "MONITOR_READY":
+
+                ready = True
+                break
+
+        if not ready:
+            raise RuntimeError(
+                "Monitor readiness timeout."
+            )
+
+        print("MONITOR_READY", flush=True)
+
+        environment = os.environ.copy()
+
+        environment["HOME"] = account.pw_dir
+        environment["USER"] = account.pw_name
+        environment["LOGNAME"] = account.pw_name
+
+        workload_start = utc_now()
+
+        with (output / "workload.log").open(
+            "w",
+            encoding="utf-8",
+        ) as log:
+
+            workload = subprocess.Popen(
+                command,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                cwd=account.pw_dir,
+                env=environment,
+                preexec_fn=drop_privileges(),
+                start_new_session=True,
+            )
+
+            try:
+
+                returncode = workload.wait(
+                    timeout=args.timeout
+                )
+
+            except subprocess.TimeoutExpired:
+
+                timed_out = True
+
+                os.killpg(
+                    workload.pid,
+                    signal.SIGTERM,
+                )
+
+                try:
+
+                    returncode = workload.wait(
+                        timeout=5
+                    )
+
+                except subprocess.TimeoutExpired:
+
+                    os.killpg(
+                        workload.pid,
+                        signal.SIGKILL,
+                    )
+
+                    returncode = workload.wait()
+
+        workload_end = utc_now()
+
+    except Exception as exc:
+
+        error = str(exc)
+
+    finally:
+
+        if workload and workload.poll() is None:
+
+            os.killpg(
+                workload.pid,
+                signal.SIGTERM,
+            )
+
+            try:
+                workload.wait(timeout=5)
+
+            except subprocess.TimeoutExpired:
+
+                os.killpg(
+                    workload.pid,
+                    signal.SIGKILL,
+                )
+
+                workload.wait()
+
+        if monitor and monitor.poll() is None:
+
+            os.killpg(
+                monitor.pid,
+                signal.SIGINT,
+            )
+
+        if monitor:
+
+            try:
+                monitor.wait(timeout=15)
+
+            except subprocess.TimeoutExpired:
+
+                os.killpg(
+                    monitor.pid,
+                    signal.SIGKILL,
+                )
+
+                monitor.wait()
+
+            thread.join(timeout=5)
+
+            while True:
+
+                try:
+                    line = line_queue.get_nowait()
+
+                except queue.Empty:
+                    break
+
+                if line is not None:
+                    lines.append(line)
+
+        raw = "".join(lines)
+
+        (output / "monitor.log").write_text(
+            raw,
+            encoding="utf-8",
+        )
+
+        counts, bins, histograms = parse_monitor(raw)
+
+        duration = 0
+
+        if workload_start and workload_end:
+
+            duration = (
+                workload_end - workload_start
+            ).total_seconds()
+
+        metadata = {
+            "run_id": run_id,
+            "kernel": platform.release(),
+            "mode": args.mode,
+            "scope": "vm-wide",
+            "command": command,
+            "monitor_ready": ready,
+            "workload_start": (
+                workload_start.isoformat()
+                if workload_start else None
+            ),
+            "workload_end": (
+                workload_end.isoformat()
+                if workload_end else None
+            ),
+            "duration_s": duration,
+            "returncode": returncode,
+            "timed_out": timed_out,
+            "monitor_returncode": (
+                monitor.returncode
+                if monitor else None
+            ),
+            "error": error,
+            "counts": counts,
+        }
+
+        with (output / "metadata.json").open(
+            "w",
+            encoding="utf-8",
+        ) as file:
+
+            json.dump(
+                metadata,
+                file,
+                indent=2,
+            )
+
+        with (output / "events.csv").open(
+            "w",
+            newline="",
+        ) as file:
+
+            writer = csv.writer(file)
+
+            writer.writerow([
+                "event",
+                "count",
+            ])
+
+            for event, count in counts.items():
+
+                writer.writerow([
+                    event,
+                    count,
+                ])
+
+        with (output / "time_bins.csv").open(
+            "w",
+            newline="",
+        ) as file:
+
+            writer = csv.writer(file)
+
+            writer.writerow([
+                "event",
+                "bin_id",
+                "time_bin_ns",
+                "count",
+            ])
+
+            for event, bin_id, count in sorted(
+                bins,
+                key=lambda value: (
+                    value[1],
+                    value[0],
+                ),
+            ):
+
+                writer.writerow([
+                    event,
+                    bin_id,
+                    BIN_NS,
+                    count,
+                ])
+
+        with (output / "histograms.csv").open(
+            "w",
+            newline="",
+        ) as file:
+
+            writer = csv.writer(file)
+
+            writer.writerow([
+                "metric",
+                "bucket",
+                "count",
+            ])
+
+            for metric, values in histograms.items():
+
+                for bucket, count in values:
+
+                    writer.writerow([
+                        metric,
+                        bucket,
+                        count,
+                    ])
+
+        for path in output.iterdir():
+
+            os.chown(
+                path,
+                uid,
+                gid,
+            )
+
+        print("RESULTS:", output)
+        print("COUNTS:", counts)
+
+        if error:
+            print("ERROR:", error)
+
+    if (
+        error
+        or not ready
+        or timed_out
+        or returncode != 0
+    ):
+        sys.exit(1)
+
+
+def main():
+
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument(
+        "--mode",
+        choices=(
+            "lightweight",
+            "detailed",
+        ),
+        default="detailed",
+    )
+
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path(
+            "/home/lmaar/e3_enhanced_results"
+        ),
+    )
+
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=120,
+    )
+
+    parser.add_argument(
+        "command",
+        nargs=argparse.REMAINDER,
+    )
+
+    args = parser.parse_args()
+
+    run(args)
+
+
+if __name__ == "__main__":
+    main()

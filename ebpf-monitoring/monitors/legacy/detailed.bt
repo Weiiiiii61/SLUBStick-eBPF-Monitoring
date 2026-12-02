@@ -1,0 +1,37 @@
+#!/usr/bin/env bpftrace
+// Detailed 監控：每個事件輸出一列 CSV。
+// 欄位：ts_ns,event,pid,comm,bytes_req,bytes_alloc,order,call_site,addr
+//   kmalloc: bytes_req / bytes_alloc / call_site / addr=ptr
+//   kfree:   call_site / addr=ptr
+//   page_*:  order / addr=pfn
+// 標題列由 run_monitor.sh 寫入（L2 的 bpftrace 0.14 無法使用 BEGIN）。
+// 為避免「監控程式自己的輸出又產生新事件」的回饋迴圈，已排除 comm 為 bpftrace、grep 的事件。
+// 注意：事件量大時 bpftrace 可能丟事件（會在 stderr 出現 "Lost N events"）。
+
+tracepoint:kmem:kmalloc
+/comm != "bpftrace" && comm != "grep"/
+{
+    printf("%llu,kmalloc,%d,%s,%lu,%lu,,%lx,%lx\n",
+           nsecs, pid, comm, args->bytes_req, args->bytes_alloc, args->call_site, args->ptr);
+}
+
+tracepoint:kmem:kfree
+/comm != "bpftrace" && comm != "grep"/
+{
+    printf("%llu,kfree,%d,%s,,,,%lx,%lx\n",
+           nsecs, pid, comm, args->call_site, args->ptr);
+}
+
+tracepoint:kmem:mm_page_alloc
+/comm != "bpftrace" && comm != "grep"/
+{
+    printf("%llu,mm_page_alloc,%d,%s,,,%d,,%lx\n",
+           nsecs, pid, comm, args->order, args->pfn);
+}
+
+tracepoint:kmem:mm_page_free
+/comm != "bpftrace" && comm != "grep"/
+{
+    printf("%llu,mm_page_free,%d,%s,,,%d,,%lx\n",
+           nsecs, pid, comm, args->order, args->pfn);
+}

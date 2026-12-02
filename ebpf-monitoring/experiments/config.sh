@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Single source of truth for every experiment parameter.
+# Edit only this file (or override with environment variables / run_all.sh flags).
+
+# --- Paths -------------------------------------------------------------
+# Directory of the official exploits checkout inside the evaluation VM.
+EXPLOITS_DIR="${EXPLOITS_DIR:-$HOME/exploits}"
+PUD_BIN="${PUD_BIN:-$EXPLOITS_DIR/userspace/eval_pud.elf}"
+PMD_BIN="${PMD_BIN:-$EXPLOITS_DIR/userspace/eval_pmd.elf}"
+
+# Root of this folder's monitors (do not change).
+EXP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MON_TRACEPOINT="${MON_TRACEPOINT:-$EXP_DIR/../monitors/ebpf_tracepoint.py}"
+MON_UPROBE="${MON_UPROBE:-$EXP_DIR/../monitors/ebpf_tracepoint_uprobe.py}"
+
+# All output goes below this directory (one runs.csv + one folder per experiment).
+RESULTS_DIR="${RESULTS_DIR:-$HOME/ebpf_results/$(hostname)_$(date +%Y%m%d)}"
+
+# --- E6 parameters: identical to the official do_eval.sh ----------------
+PUD_SIZES=(8 16 32 64 96 128 256)
+PMD_SIZES=(512 1024 2048 4096)
+PUD_REPS="${PUD_REPS:-1024}"      # official do_eval_pud*.sh
+PMD_REPS="${PMD_REPS:-128}"       # official do_eval_pmd*.sh
+# Each size is run twice: with CPU pinning (default) and without (extra arg "0").
+
+# --- Control groups C0-C3 ----------------------------------------------
+C_REPS="${C_REPS:-30}"
+C_DURATION="${C_DURATION:-10}"    # seconds each control workload runs
+# TODO(confirm with the C0-C3 spec): the stress-ng commands below are proposals.
+C0_CMD="/usr/bin/sleep ${C_DURATION}"
+C1_CMD="stress-ng --cpu 2 --timeout ${C_DURATION}s"
+C2_CMD="stress-ng --vm 1 --vm-bytes 256M --timeout ${C_DURATION}s"
+C3_CMD="stress-ng --sock 2 --timeout ${C_DURATION}s"
+
+# --- Misc ----------------------------------------------------------------
+RUN_TIMEOUT="${RUN_TIMEOUT:-120}"        # seconds; passed to the monitor as --timeout
+SLEEP_BETWEEN="${SLEEP_BETWEEN:-1}"      # pause after every run
+MONITOR_MODE="detailed"                  # the only mode used in these experiments

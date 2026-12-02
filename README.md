@@ -1,3 +1,7 @@
+> **This fork adds an eBPF monitoring study of SLUBStick.**
+> See [`ebpf-monitoring/`](ebpf-monitoring/README.md) for the monitors, experiment scripts, and analysis.
+> All original SLUBStick files are unchanged.
+
 
 
 # SLUBStick Artifacts
