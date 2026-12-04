@@ -44,3 +44,14 @@ MAX_CONSECUTIVE_ERRORS="${MAX_CONSECUTIVE_ERRORS:-3}"
 ALLOW_TAINTED="${ALLOW_TAINTED:-0}"
 SLEEP_BETWEEN="${SLEEP_BETWEEN:-0}"      # seconds paused after every run; default 0 matches the official do_eval scripts (no pause). Set to 1+ if the VM needs a pause between runs.
 MONITOR_MODE="detailed"                  # the only mode used in these experiments
+
+# --- Run order (PUD must come before PMD on every boot) ---------------------------------
+# Starting PUD attack runs after PMD attack runs, without a reboot in between, was seen to
+# make the kernel warn / hit a BUG at once (also with no monitor attached). Experiments 2
+# and 3 can therefore run only one part of the E6 matrix: all | pud | pmd. run_all.sh uses
+# this to run every PUD cell of both experiments first and every PMD cell afterwards.
+E6_PART="${E6_PART:-all}"
+# The runner refuses to start a PUD cell once a PMD run has happened since boot.
+# Set to 1 only to reproduce the problem on purpose.
+ALLOW_PMD_THEN_PUD="${ALLOW_PMD_THEN_PUD:-0}"
+ORDER_STATE_FILE="${ORDER_STATE_FILE:-/tmp/ebpf_monitoring_attack_order_$(id -u).state}"

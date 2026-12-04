@@ -36,18 +36,39 @@ taint_flags() {   # human readable, e.g. "D W O E"
     echo "${out:-none}"
 }
 
+# Run a command, send its output to a file, and give up after N seconds. On a broken kernel
+# reads such as /proc/slabinfo or dmesg, and even sync, can block forever, and a task stuck
+# in the kernel cannot be killed (so `timeout` would block too). A stuck child is left behind.
+bounded() {   # bounded <seconds> <output file> <command...>; returns 124 on give-up
+    local secs="$1" out="$2" p i; shift 2
+    "$@" > "$out" 2>&1 &
+    p=$!
+    for ((i = 0; i < secs * 20; i++)); do
+        if [ ! -e "/proc/$p" ]; then wait "$p" 2>/dev/null; return $?; fi
+        sleep 0.05
+    done
+    echo "[gave up after ${secs}s: command still running, left behind]" >> "$out"
+    disown "$p" 2>/dev/null
+    return 124
+}
+
 progress() {   # append one line and force it to disk (survives a VM freeze)
     echo "$(date -Is) uptime=$(uptime_s) $*" >> "$PROGRESS_LOG"
-    sync "$PROGRESS_LOG" 2>/dev/null || sync
+    bounded 5 /dev/null sync "$PROGRESS_LOG" || bounded 5 /dev/null sync
 }
 
 # dmesg lines with a kernel timestamp >= $1 (seconds since boot)
+# Returns 124 (after printing what it got) if dmesg itself blocks: the kernel is probably broken.
 dmesg_since() {
-    sudo dmesg 2>/dev/null | awk -v t="$1" '
+    local tmp rc; tmp=$(mktemp)
+    bounded 15 "$tmp" sudo dmesg; rc=$?
+    awk -v t="$1" '
         match($0, /^\[ *[0-9]+\.[0-9]+\]/) {
             keep = (substr($0, RSTART + 1, RLENGTH - 2) + 0 >= t)
         }
-        keep'    # lines without a timestamp follow the previous line
+        keep' "$tmp"    # lines without a timestamp follow the previous line
+    rm -f "$tmp"
+    return $rc
 }
 
 # Refuse to start on a kernel that already oopsed / warned since boot.
@@ -65,6 +86,32 @@ check_kernel_clean() {
         return 1
     fi
     return 0
+}
+
+# PUD attack runs right after PMD attack runs (no reboot in between) were seen to make the
+# kernel warn / hit a BUG, even without any monitor. Remember per boot whether a PMD run
+# started, and refuse to start a PUD cell afterwards. Cell names start with pud_ / pmd_.
+attack_order_guard() {
+    local cell="$1" boot last
+    [ "${ALLOW_PMD_THEN_PUD:-0}" = 1 ] && return 0
+    boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || return 0
+    last=$(cat "$ORDER_STATE_FILE" 2>/dev/null)
+    case "$cell" in
+        pmd_*) echo "$boot pmd" > "$ORDER_STATE_FILE" 2>/dev/null ;;
+        pud_*) if [ "$last" = "$boot pmd" ]; then
+                   halt "refusing to start $cell: PMD attack runs already happened since this boot, and PUD runs after PMD runs break the kernel." "" \
+                        "reboot the VM, redo the setup (helper.ko, Huge Pages), then run the SAME command again. Nothing was lost: no run was started. (./run_all.sh always runs all PUD cells before any PMD cell.)"
+               fi ;;
+    esac
+    return 0
+}
+
+# E6_PART must be all, pud or pmd (used by experiments 2 and 3).
+check_e6_part() {
+    case "$E6_PART" in
+        all|pud|pmd) ;;
+        *) echo "E6_PART must be all, pud or pmd (got '$E6_PART')"; exit 1 ;;
+    esac
 }
 
 init_results() {
@@ -142,16 +189,19 @@ capture_incident() {
         echo "taint=$(taint_value) ($(taint_flags "$(taint_value)"))"
         echo "run_dir=${rundir:-none}"
     } > "$dir/info.txt"
-    dmesg_since "$up0" > "$dir/dmesg_since_run_start.txt"
-    sudo dmesg 2>/dev/null | tail -n 300 > "$dir/dmesg_tail.txt"
+    # Every read that touches the (possibly broken) kernel is bounded, and the ones most
+    # likely to block (slabinfo needs the slab mutex) come last, so a hang loses little.
     cp "$console" "$dir/console.txt" 2>/dev/null
     [ -n "$rundir" ] && [ -d "$rundir" ] && cp -r "$rundir" "$dir/run_dir" 2>/dev/null
-    ps -eo pid,ppid,pgid,stat,wchan:32,etime,cmd > "$dir/ps.txt" 2>&1
-    cat /proc/meminfo > "$dir/meminfo.txt" 2>&1
-    sudo cat /proc/slabinfo > "$dir/slabinfo.txt" 2>&1
-    grep -i huge /proc/meminfo > "$dir/hugepages.txt" 2>&1
     tail -n 20 "$PROGRESS_LOG" > "$dir/progress_tail.txt" 2>/dev/null
-    sync
+    dmesg_since "$up0" > "$dir/dmesg_since_run_start.txt"
+    bounded 15 "$dir/dmesg_full.txt" sudo dmesg
+    tail -n 300 "$dir/dmesg_full.txt" > "$dir/dmesg_tail.txt" 2>/dev/null
+    bounded 10 "$dir/meminfo.txt" cat /proc/meminfo
+    grep -i huge "$dir/meminfo.txt" > "$dir/hugepages.txt" 2>/dev/null
+    bounded 10 "$dir/ps.txt" ps -eo pid,ppid,pgid,stat,wchan:32,etime,cmd
+    bounded 10 "$dir/slabinfo.txt" sudo cat /proc/slabinfo
+    bounded 10 /dev/null sync
     echo "$dir"
 }
 
@@ -166,13 +216,17 @@ cleanup_after_hang() {
 }
 
 halt() {   # print the stop banner and exit the experiment script
-    local why="$1" incident="$2"
+    local why="$1" incident="$2" todo="${3:-}"
     log "=================================================================="
     log "STOPPED: $why"
     [ -n "$incident" ] && log "Details saved in: $incident"
-    log "What to do: reboot the VM, redo the setup (helper.ko, Huge Pages),"
-    log "then run the SAME command again. Finished runs are kept; the failed"
-    log "run is not counted and will be redone."
+    if [ -n "$todo" ]; then
+        log "What to do: $todo"
+    else
+        log "What to do: reboot the VM, redo the setup (helper.ko, Huge Pages),"
+        log "then run the SAME command again. Finished runs are kept; the failed"
+        log "run is not counted and will be redone."
+    fi
     log "=================================================================="
     progress "HALT reason=\"$why\" incident=${incident:-none}"
     exit "$EXIT_STOP"
@@ -192,6 +246,7 @@ run_cell() {
     if [ "${DRY_RUN:-0}" = 1 ]; then
         log "[dry-run] $exp/$cell: would run $todo more ($have/$reps done): ${cmd[*]}"; return 0
     fi
+    attack_order_guard "$cell"
     dir="$RESULTS_DIR/$exp/$cell"
     mkdir -p "$dir"
     local rep consecutive_errors=0
@@ -234,11 +289,14 @@ run_cell() {
         [ -z "$label" ] && [ "$rc" -eq 3 ] && label=HANG           # monitor: process survived SIGKILL
 
         # Kernel check: new error lines in dmesg, or new bad taint bits.
-        local new_err taint1
-        new_err=$(dmesg_since "$up0" | grep -cE "$KERNEL_ERR_RE")
+        local new_err taint1 dm dm_rc
+        dm=$(mktemp)
+        dmesg_since "$up0" > "$dm"; dm_rc=$?
+        new_err=$(grep -cE "$KERNEL_ERR_RE" "$dm"); rm -f "$dm"
         taint1=$(taint_value)
-        if [ "${new_err:-0}" -gt 0 ] || (( (taint1 & ~taint0) & TAINT_BAD_MASK )); then
+        if [ "${new_err:-0}" -gt 0 ] || [ "$dm_rc" -eq 124 ] || (( (taint1 & ~taint0) & TAINT_BAD_MASK )); then
             label=KERNEL_ERROR
+            [ "$dm_rc" -eq 124 ] && log "dmesg did not answer within 15 s: the kernel is probably broken"
         fi
         [ -z "$label" ] && label=$(classify "$kind" "$rc" "$rundir")
 

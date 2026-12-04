@@ -23,6 +23,13 @@
   freed its maps). Whether eBPF monitoring makes this more frequent is not yet known.
   The runner now detects new kernel errors after every run, stops, and asks for a reboot;
   see the `KERNEL_ERROR` / `HANG` labels in `EXPERIMENT_DESIGN.md`.
+- **PUD after PMD breaks the kernel:** running PUD attack runs after PMD attack runs on the
+  same boot produced `WARNING ... free_large_kmalloc` and `kernel BUG at mm/slub.c:435`
+  (`helper_ioctl -> kfree`) within the first PUD runs, also when no monitor was attached
+  (40 PMD runs, then the first PUD run warned). PUD-only runs (3000 in a row) and
+  PUD-then-PMD runs were clean. The runner therefore runs all PUD cells first, and refuses to
+  start a PUD cell after a PMD run on the same boot (`ALLOW_PMD_THEN_PUD=1` overrides it for
+  reproduction only). Reboot between a PMD phase and any later PUD phase.
 - **Fixed in the monitors:** the workload used to drop privileges with `preexec_fn`, which
   can deadlock while the bpftrace reader thread runs; it now uses `Popen(user=, group=,
   extra_groups=)`. The final waits after `SIGKILL` used to have no timeout and could block

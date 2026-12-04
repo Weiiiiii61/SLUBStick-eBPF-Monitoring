@@ -29,6 +29,10 @@ if (( taint & ((1 << 7) | (1 << 9) | (1 << 14)) )); then
 else
     ok "kernel not tainted by oops/warning (tainted=$taint)"
 fi
+boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+if [ "$(cat "$ORDER_STATE_FILE" 2>/dev/null)" = "$boot_id pmd" ]; then
+    echo "  [WARN] PMD attack runs already happened since this boot: PUD cells will be refused until you reboot"
+fi
 avail_gb=$(df -P "$HOME" | awk 'NR==2{print int($4/1048576)}')
 [ "$avail_gb" -ge 5 ] && ok "free disk ${avail_gb} GB" || bad "less than 5 GB free disk"
 echo "  [info] nr_hugepages=$(cat /proc/sys/vm/nr_hugepages 2>/dev/null) (not modified by these scripts)"

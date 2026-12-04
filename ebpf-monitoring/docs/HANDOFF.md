@@ -35,8 +35,11 @@ Open `~/ebpf_smoke/runs.csv`: there should be one row per run with a `result`
 nohup ./run_all.sh > run_all.log 2>&1 &
 tail -f run_all.log
 ```
+- **Run order:** `run_all.sh` runs the controls, then the PUD cells of both E6 experiments,
+  then the PMD cells of both. This order matters, see "PUD must run before PMD" below.
 - Each experiment can also be started alone: `./run_all.sh --only controls`
-  (`ebpf-tracepoint`, `ebpf-tracepoint-uprobe`).
+  (`ebpf-tracepoint`, `ebpf-tracepoint-uprobe`), and only the PUD or PMD cells with
+  `--part pud` / `--part pmd`.
 - **Resumable:** if the VM or the run stops, start the same command again; finished runs
   are counted from `runs.csv` and are not repeated.
 - Results go to `~/ebpf_results/<hostname>_<date>/` unless you pass `--results-dir`.
@@ -48,6 +51,21 @@ tail -f run_all.log
   together roughly 10-12 hours.
 - By default there is now no pause between runs (matching the official `do_eval` scripts).
   To re-enable a pause, run `SLEEP_BETWEEN=1 ./run_all.sh` (seconds).
+
+## PUD must run before PMD (important)
+Starting PUD attack runs **after** PMD attack runs on the same boot was seen to make the
+kernel report a warning or `kernel BUG at mm/slub.c:435` on the very first PUD runs, even
+with no monitor attached. The official `do_eval.sh` order (all PUD, then all PMD) does not
+hit this. Therefore:
+- Use `./run_all.sh` as is. It runs every PUD cell of both experiments first and every PMD
+  cell afterwards.
+- If you split the work yourself (`--only`, `--part`), run all PUD parts first and all PMD
+  parts last, and **reboot between a PMD phase and any later PUD phase**.
+- The scripts remember per boot that a PMD run started and refuse to start a PUD cell after
+  that (`STOPPED: refusing to start pud_...`, exit code 2, nothing is run). Reboot, redo the
+  setup and run the same command again. `tools/check_env.sh` also warns about this.
+- Resuming is safe: after a stop in the PMD phase, reboot and run the same command; finished
+  PUD cells are skipped and the PMD cells continue.
 
 ## If the run stops by itself (kernel error, hang)
 SLUBStick can occasionally break the guest kernel. After every run the scripts check

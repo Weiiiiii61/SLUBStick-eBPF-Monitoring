@@ -32,6 +32,13 @@ requested/allocated size histograms. Each run starts its own bpftrace session, w
 
 Total: 22 cells, 15,360 runs per experiment.
 
+### Run order
+All PUD cells run before any PMD cell, on every boot. Experiments 2 and 3 therefore are
+not run one after the other; `run_all.sh` runs the PUD cells of both first, then the PMD
+cells of both (experiments 2 and 3 can run only one part with `E6_PART=pud|pmd`). PUD attack
+runs after PMD attack runs on the same boot break the kernel (see `KNOWN_ISSUES.md`); the
+runner refuses to start a PUD cell once a PMD run has started since boot.
+
 ## Result labels
 Each E6 run is labelled from the workload output using the same strings as the official
 `eval.py`: `SUCCESS`, `FAIL`, `RETRY`. `RETRY` (the timing side channel found no usable
