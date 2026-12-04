@@ -34,5 +34,13 @@ C3_CMD="stress-ng --sock 2 --timeout ${C_DURATION}s"
 
 # --- Misc ----------------------------------------------------------------
 RUN_TIMEOUT="${RUN_TIMEOUT:-120}"        # seconds; passed to the monitor as --timeout
+# Hard limit for one whole run (monitor start + workload + teardown). If a run is still
+# alive after this, it is labelled HANG and the batch stops (the kernel is probably broken).
+RUN_HARD_TIMEOUT="${RUN_HARD_TIMEOUT:-$((RUN_TIMEOUT + 120))}"
+# Stop the batch after this many consecutive ERROR runs (monitor or tool failures).
+MAX_CONSECUTIVE_ERRORS="${MAX_CONSECUTIVE_ERRORS:-3}"
+# Refuse to start if the kernel is already tainted by an oops/warning since boot.
+# Set to 1 only if you know the existing taint is unrelated.
+ALLOW_TAINTED="${ALLOW_TAINTED:-0}"
 SLEEP_BETWEEN="${SLEEP_BETWEEN:-0}"      # seconds paused after every run; default 0 matches the official do_eval scripts (no pause). Set to 1+ if the VM needs a pause between runs.
 MONITOR_MODE="detailed"                  # the only mode used in these experiments

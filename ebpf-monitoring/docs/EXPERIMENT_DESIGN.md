@@ -35,9 +35,22 @@ Total: 22 cells, 15,360 runs per experiment.
 ## Result labels
 Each E6 run is labelled from the workload output using the same strings as the official
 `eval.py`: `SUCCESS`, `FAIL`, `RETRY`. `RETRY` (the timing side channel found no usable
-start) is reported separately and is not counted as a failure. Other labels: `TIMEOUT`,
-`ERROR` (non-zero exit without a label), `UNKNOWN`. Control runs are `OK` or `ERROR`.
-Success rate is `SUCCESS / (SUCCESS + FAIL)`, as in `eval.py`.
+start) is reported separately and is not counted as a failure. Other valid labels:
+`TIMEOUT` (the workload exceeded `RUN_TIMEOUT` and was killed) and `UNKNOWN` (exit 0 but no
+label). Control runs are `OK`. Success rate is `SUCCESS / (SUCCESS + FAIL)`, as in `eval.py`.
+
+Invalid runs are recorded but never counted as a completed repetition; the same repetition
+is redone when the experiment is resumed:
+
+| Label | Meaning | What the runner does |
+|---|---|---|
+| `KERNEL_ERROR` | new `BUG` / `Oops` / `WARNING` / lockup lines in `dmesg` since the run started, or a new D/W/L taint flag | saves an incident, stops the batch |
+| `HANG` | the run did not finish within `RUN_HARD_TIMEOUT`, or a process survived `SIGKILL` | saves an incident, stops the batch |
+| `ERROR` | monitor or tool failure (non-zero exit without a label) | redoes the run; stops after `MAX_CONSECUTIVE_ERRORS` in a row |
+
+Rationale: SLUBStick deliberately corrupts slab state, and a failed attempt can occasionally
+break the kernel (this also happened once in the plain, unmonitored E6 runs). Once the kernel
+has oopsed, every later run is invalid, so the batch must stop and the VM must be rebooted.
 
 ## Comparability rules
 - Use the official evaluation environment and its official parameters; the scripts never
@@ -45,5 +58,7 @@ Success rate is `SUCCESS / (SUCCESS + FAIL)`, as in `eval.py`.
 - All parameters live in `experiments/config.sh`; nothing is hard-coded elsewhere.
 - Every run is recorded in `runs.csv`; an `environment_snapshot.txt` (kernel, bpftrace
   version, memory, CPU count, config) is written at the start of each results directory.
+- Never run on a kernel that has already oopsed or warned since boot; the runner refuses to
+  start in that case (`ALLOW_TAINTED=1` overrides it, but the results are then suspect).
 - Interpret event counts carefully: many allocation events do not by themselves mean
   the cross-cache attack succeeded.

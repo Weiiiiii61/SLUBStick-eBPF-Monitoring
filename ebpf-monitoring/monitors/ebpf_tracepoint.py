@@ -26,6 +26,9 @@ EVENTS = (
 
 BIN_NS = 100_000_000
 
+# Exit code when a child process could not be killed (see stop_process_group).
+EXIT_STUCK = 3
+
 COUNT_RE = re.compile(
     r"^@events\[tracepoint:kmem:(\w+)\]:\s*(\d+)$"
 )
@@ -103,17 +106,55 @@ def get_original_user():
     return uid, gid, account
 
 
-def drop_privileges():
+def unprivileged_popen_kwargs():
+
+    # Run the workload as the invoking (sudo) user.
+    # Uses Popen's built-in user/group/extra_groups (done in C between fork
+    # and exec) instead of preexec_fn, which is not safe while the bpftrace
+    # reader thread is running (it can deadlock the child before exec).
 
     uid, gid, account = get_original_user()
 
-    def apply():
+    return {
+        "user": uid,
+        "group": gid,
+        "extra_groups": os.getgrouplist(account.pw_name, gid),
+    }
 
-        os.initgroups(account.pw_name, gid)
-        os.setgid(gid)
-        os.setuid(uid)
 
-    return apply
+# Seconds to wait for a process to exit after SIGKILL before giving up.
+# A task stuck in the kernel (D state, or after a kernel BUG) cannot be
+# killed; never wait for it forever.
+KILL_GRACE_S = 10
+
+
+def stop_process_group(proc, first_signal, grace, name, stuck):
+
+    """Signal the process group, escalate to SIGKILL, never block forever.
+
+    Returns the exit code, or None if the process could not be reaped
+    (it is then recorded in `stuck`)."""
+
+    try:
+        os.killpg(proc.pid, first_signal)
+    except ProcessLookupError:
+        pass
+
+    try:
+        return proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        pass
+
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+    try:
+        return proc.wait(timeout=KILL_GRACE_S)
+    except subprocess.TimeoutExpired:
+        stuck.append(name)
+        return None
 
 
 def parse_monitor(text):
@@ -240,6 +281,7 @@ def run(args):
     returncode = None
     timed_out = False
     error = None
+    stuck = []
 
     try:
 
@@ -321,7 +363,7 @@ def run(args):
                 stdin=subprocess.DEVNULL,
                 cwd=account.pw_dir,
                 env=environment,
-                preexec_fn=drop_privileges(),
+                **unprivileged_popen_kwargs(),
                 start_new_session=True,
             )
 
@@ -335,25 +377,13 @@ def run(args):
 
                 timed_out = True
 
-                os.killpg(
-                    workload.pid,
+                returncode = stop_process_group(
+                    workload,
                     signal.SIGTERM,
+                    5,
+                    "workload",
+                    stuck,
                 )
-
-                try:
-
-                    returncode = workload.wait(
-                        timeout=5
-                    )
-
-                except subprocess.TimeoutExpired:
-
-                    os.killpg(
-                        workload.pid,
-                        signal.SIGKILL,
-                    )
-
-                    returncode = workload.wait()
 
         workload_end = utc_now()
 
@@ -363,45 +393,30 @@ def run(args):
 
     finally:
 
-        if workload and workload.poll() is None:
+        if (
+            workload
+            and workload.poll() is None
+            and "workload" not in stuck
+        ):
 
-            os.killpg(
-                workload.pid,
+            stop_process_group(
+                workload,
                 signal.SIGTERM,
-            )
-
-            try:
-                workload.wait(timeout=5)
-
-            except subprocess.TimeoutExpired:
-
-                os.killpg(
-                    workload.pid,
-                    signal.SIGKILL,
-                )
-
-                workload.wait()
-
-        if monitor and monitor.poll() is None:
-
-            os.killpg(
-                monitor.pid,
-                signal.SIGINT,
+                5,
+                "workload",
+                stuck,
             )
 
         if monitor:
 
-            try:
-                monitor.wait(timeout=15)
-
-            except subprocess.TimeoutExpired:
-
-                os.killpg(
-                    monitor.pid,
-                    signal.SIGKILL,
-                )
-
-                monitor.wait()
+            # SIGINT lets bpftrace print its maps before exiting.
+            stop_process_group(
+                monitor,
+                signal.SIGINT,
+                15,
+                "bpftrace",
+                stuck,
+            )
 
             thread.join(timeout=5)
 
@@ -456,6 +471,7 @@ def run(args):
                 if monitor else None
             ),
             "error": error,
+            "stuck_processes": stuck,
             "counts": counts,
         }
 
@@ -554,6 +570,13 @@ def run(args):
 
         if error:
             print("ERROR:", error)
+
+        if stuck:
+            print("STUCK:", ",".join(stuck), flush=True)
+
+    if stuck:
+        # A process survived SIGKILL: the kernel is probably broken.
+        sys.exit(EXIT_STUCK)
 
     if (
         error

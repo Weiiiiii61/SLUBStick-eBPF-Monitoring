@@ -16,5 +16,16 @@
   `tools/check_env.sh` warns if they are not found.
 - **Per-run overhead:** every run starts and stops its own bpftrace session, which adds
   a few seconds per run; plan the total time accordingly (use `--reps 3` to measure it).
+- **Kernel errors during E6:** SLUBStick deliberately corrupts slab state and can
+  occasionally break the kernel (seen once in the plain, unmonitored E6 runs, and in a
+  monitored run where the kernel reported `kernel BUG at mm/slub.c:435` from
+  `helper_ioctl -> kfree`, followed by a crash in `bpf_map_free_deferred` while bpftrace
+  freed its maps). Whether eBPF monitoring makes this more frequent is not yet known.
+  The runner now detects new kernel errors after every run, stops, and asks for a reboot;
+  see the `KERNEL_ERROR` / `HANG` labels in `EXPERIMENT_DESIGN.md`.
+- **Fixed in the monitors:** the workload used to drop privileges with `preexec_fn`, which
+  can deadlock while the bpftrace reader thread runs; it now uses `Popen(user=, group=,
+  extra_groups=)`. The final waits after `SIGKILL` used to have no timeout and could block
+  forever on a task stuck in the kernel; they are now bounded (exit code 3).
 - **RETRY:** a run whose timing side channel found no usable start is `RETRY`, not `FAIL`.
 - **Interpretation:** many allocation events do not mean the attack succeeded.

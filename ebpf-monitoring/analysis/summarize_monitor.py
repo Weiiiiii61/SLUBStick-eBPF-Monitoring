@@ -3,6 +3,8 @@
 
 Reads <results-dir>/runs.csv and, for every run folder, events.csv, metadata.json,
 monitor.log and (ebpf_tracepoint_uprobe only) phases.csv.
+Runs labelled KERNEL_ERROR, HANG or ERROR are invalid and skipped unless
+--include-invalid is given.
 Writes <results-dir>/monitor_runs.csv with one row per run:
 
   experiment, cell, rep, result, duration_s,
@@ -41,9 +43,13 @@ def phase_stats(path):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("results_dir", type=Path)
+    ap.add_argument("--include-invalid", action="store_true",
+                    help="also include KERNEL_ERROR / HANG / ERROR runs")
     args = ap.parse_args()
 
     runs = pd.read_csv(args.results_dir / "runs.csv")
+    if not args.include_invalid:
+        runs = runs[~runs["result"].isin(["KERNEL_ERROR", "HANG", "ERROR"])]
     rows = []
     for r in runs.itertuples():
         d = args.results_dir / str(r.run_dir)

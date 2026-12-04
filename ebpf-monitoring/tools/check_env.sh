@@ -22,6 +22,13 @@ for b in "$PUD_BIN" "$PMD_BIN"; do
     nm -C "$b" 2>/dev/null | grep -q "alloc_objs" && ok "  uprobe symbols found in $(basename "$b")" \
         || echo "  [WARN] alloc_objs symbols not found in $(basename "$b") (needed for ebpf_tracepoint_uprobe)"
 done
+sudo dmesg >/dev/null 2>&1 && ok "dmesg readable with sudo" || bad "cannot read dmesg with sudo (needed for kernel error detection)"
+taint=$(cat /proc/sys/kernel/tainted 2>/dev/null || echo 0)
+if (( taint & ((1 << 7) | (1 << 9) | (1 << 14)) )); then
+    bad "kernel already tainted by an oops/warning since boot (tainted=$taint): reboot first"
+else
+    ok "kernel not tainted by oops/warning (tainted=$taint)"
+fi
 avail_gb=$(df -P "$HOME" | awk 'NR==2{print int($4/1048576)}')
 [ "$avail_gb" -ge 5 ] && ok "free disk ${avail_gb} GB" || bad "less than 5 GB free disk"
 echo "  [info] nr_hugepages=$(cat /proc/sys/vm/nr_hugepages 2>/dev/null) (not modified by these scripts)"

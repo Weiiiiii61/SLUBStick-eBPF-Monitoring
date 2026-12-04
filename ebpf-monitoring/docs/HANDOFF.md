@@ -49,6 +49,24 @@ tail -f run_all.log
 - By default there is now no pause between runs (matching the official `do_eval` scripts).
   To re-enable a pause, run `SLEEP_BETWEEN=1 ./run_all.sh` (seconds).
 
+## If the run stops by itself (kernel error, hang)
+SLUBStick can occasionally break the guest kernel. After every run the scripts check
+`dmesg` and the kernel taint flags; if something went wrong they stop with a banner like
+```
+STOPPED: kernel error during ebpf_tracepoint/pud_8_pin rep 37 ...
+Details saved in: ~/ebpf_results/<dir>/incidents/<...>
+```
+and exit with code 2. Then:
+1. Reboot the VM (a kernel that has oopsed cannot be trusted).
+2. Redo the official setup (load `helper.ko`, Huge Pages, ...).
+3. Run **the same command** again. Finished runs are kept; the failed run is recorded as
+   `KERNEL_ERROR` / `HANG` in `runs.csv` but not counted, and is redone.
+
+The scripts also refuse to start if the kernel already reports an oops or warning since
+boot (`tools/check_env.sh` shows this too) - reboot first.
+If the whole VM freezes instead, the last `START` line in `progress.log` tells which run
+was active.
+
 ## 5. Hand the results back
 1. Fill in `docs/ENVIRONMENT_TEMPLATE.md` (one copy per machine).
 2. Archive the whole results directory:
@@ -64,5 +82,6 @@ tail -f run_all.log
    as the archive, not through git.
 
 ## If something goes wrong
-Send us `runs.csv`, `environment_snapshot.txt`, the last 50 lines of `run_all.log`, and
-`<results>/<experiment>/<cell>/last_console.txt` of the failing cell.
+Send us `runs.csv`, `progress.log`, `environment_snapshot.txt`, the last 50 lines of
+`run_all.log`, and the whole `incidents/` folder (or, if there is none,
+`<results>/<experiment>/<cell>/last_console.txt` of the failing cell).
